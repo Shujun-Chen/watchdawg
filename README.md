@@ -1,131 +1,182 @@
-# 看门狗
+# Watchdawg 看门狗
 
-一个本地命令行工具，复刻商业软件 Clamshell.app 的核心功能：让 MacBook 合盖后保持唤醒、后台任务继续跑，并内置自动保护，用完自动恢复休眠。不联网、不装额外依赖、不需要管理员常驻。
+**Keep a MacBook awake with the lid closed — with a watchdog that automatically restores sleep on timeout, low battery, or overheating.**
 
-## 它解决什么
+让 MacBook 合盖后保持唤醒、后台任务继续跑；内置看门狗，到时间、电量过低或 SoC 过热时自动恢复休眠。
 
-macOS 默认合盖就强制休眠（硬件级），`caffeinate` 挡不住。真正的开关是 `pmset -a disablesleep 1`，但它有两个坑：需要 sudo、且跨重启保留——忘了关把机器塞包里会过热。这个工具就是把开关包起来，加上看门狗，解决这两个坑。
+<p align="center">
+  <a href="https://github.com/Shujun-Chen/watchdawg"><img src="https://img.shields.io/badge/language-Bash-4EAA25?style=flat-square&logo=gnubash" alt="Bash"></a>
+  <a href="https://github.com/Shujun-Chen/watchdawg"><img src="https://img.shields.io/badge/platform-macOS%2026%2B%20(Apple%20Silicon)-blue?style=flat-square&logo=apple" alt="macOS 26+ Apple Silicon"></a>
+  <a href="https://github.com/Shujun-Chen/watchdawg/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License"></a>
+  <a href="https://github.com/Shujun-Chen/watchdawg"><img src="https://img.shields.io/badge/dependencies-none-lightgrey?style=flat-square" alt="No dependencies"></a>
+  <a href="https://github.com/Shujun-Chen/watchdawg"><img src="https://img.shields.io/github/stars/Shujun-Chen/watchdawg?style=flat-square&logo=github" alt="GitHub stars"></a>
+  <a href="https://github.com/Shujun-Chen/watchdawg/commits/main"><img src="https://img.shields.io/github/last-commit/Shujun-Chen/watchdawg?style=flat-square" alt="Last commit"></a>
+</p>
 
-## 仓库
+English | [中文](README.zh-CN.md)
 
-仓库名：**watchdawg**（中文名「看门狗」对应到这里）。
+> Repository name: **watchdawg** (the Chinese name 看门狗 maps here). The script itself is named `看门狗`.
+
+## Table of Contents
+
+- [Why Watchdawg](#why-watchdawg)
+- [Features](#features)
+- [Installation](#installation)
+- [Quick Start](#quick-start)
+- [Usage](#usage)
+- [Configuration](#configuration)
+- [How it works](#how-it-works)
+- [Overheat protection](#overheat-protection)
+- [Safety notes](#safety-notes)
+- [FAQ](#faq)
+- [Roadmap](#roadmap)
+- [Contributing](#contributing)
+- [License](#license)
+- [Acknowledgements](#acknowledgements)
+
+## Why Watchdawg
+
+macOS forces a laptop to sleep when you close the lid. `caffeinate` cannot stop that. The real switch is `pmset -a disablesleep 1`, which has two problems: it needs `sudo`, and it persists across reboots — forget to turn it off, put the machine in a bag, and it overheats.
+
+Watchdawg wraps that switch in a time-limited session with a root watchdog process. When the session ends — by timeout, by low battery on battery power, or by high SoC temperature — it sets `disablesleep 0` and cleans up, without asking for your password again.
+
+It is a single self-contained Bash script with no dependencies beyond the tools macOS ships with (`pmset`, `sudo`, `nohup`, `ioreg`), and it does not use the network.
+
+## Features
+
+- ⏱ **Timed sessions** — `on [minutes]`, default 120 minutes; the watchdog restores sleep automatically when time is up.
+- 🔋 **Low-battery guard** — on battery power, restores sleep when charge drops below 20% (configurable), so the battery is not drained.
+- 🌡 **Overheat guard** — reads SoC hotspot temperature via the system `/usr/libexec/smcDiagnose` tool and restores sleep when it stays at or above 95°C for 3 consecutive checks (configurable); battery temperature ≥ 45°C is a secondary trigger.
+- 🔒 **No second password prompt** — the watchdog runs as root, so automatic sleep restoration does not need `sudo` again.
+- 🧹 **Stale-state detection** — `status` warns if `disablesleep` is still on while no watchdog is running (e.g. left over after a reboot) and tells you how to turn it off.
+- 🚨 **Honest failure mode** — if SMC temperature cannot be read, it never silently pretends everything is fine: each check logs `thermal: SMC unreadable` and `status` shows overheat protection as unavailable.
+- 📴 **Offline, zero install** — pure bash 3.2, no package manager, no background service or launchd daemon.
+
+## Installation
+
+Requirements:
+
+- Apple Silicon Mac (M series), macOS 26 or later (overheat protection tested on macOS 27)
+- System `bash` 3.2, `pmset`, `sudo`, `nohup`, `ioreg` — nothing to install
+- `sudo` access once per `on` command (the watchdog itself runs as root)
+- `/usr/libexec/smcDiagnose` (bundled with the system) for temperature readings
 
 ```bash
 git clone https://github.com/Shujun-Chen/watchdawg.git
 cd watchdawg
+chmod +x 看门狗        # if the executable bit was lost
 ./看门狗 status
 ```
 
-## 环境要求
-
-- Apple Silicon Mac（M 系列），macOS 26 及以上
-- 系统自带 bash 3.2 与 `pmset` / `sudo` / `nohup`，无需安装任何依赖
-- 需要 sudo 权限启用 `pmset -a disablesleep`（脚本会以 root 运行看门狗进程）
-- 过热保护依赖系统自带的 `/usr/libexec/smcDiagnose`（macOS 27 实测可用）；读不到温度时 `status` 会明确提示不可用
-
-## 用法
-
-```bash
-./看门狗 on [分钟]   # 启用，默认 120 分钟；需要输一次 sudo 密码
-./看门狗 off         # 立即关闭并恢复休眠
-./看门狗 status      # 查看当前状态
-./看门狗 help        # 帮助
-```
-
-启用后合盖即可。到时间会自动恢复休眠，不用记着回来关。
-
-想长期用，可以把它放进 PATH，例如：
+Optional — put it on your `PATH`:
 
 ```bash
 ln -s "$(pwd)/看门狗" /usr/local/bin/看门狗
 ```
 
-这一步是可选的，需要你自己决定——它会在你的 `PATH` 里留一个命令。
-
-## 三层保护
-
-1. **超时**：默认 120 分钟到点自动恢复休眠（可自定义）。
-2. **电量**：用电池供电时，电量低于 20% 自动恢复休眠，避免耗尽。
-3. **过热**：SoC 热点温度连续 3 次检查达到 95°C 就自动恢复休眠。这一层是**真实生效**的，不是降级占位——实测能读到温度，见下方"测温数据来源"。
-
-看门狗以 root 运行，因此自动恢复时不需要你再输密码。
-
-## 过热保护
-
-### 为什么不用 `pmset -g therm`
-
-在 Apple Silicon 机器上 `pmset -g therm` 只输出三行 `Note: No ... recorded`，没有任何数值。这不是权限问题，而是 Apple Silicon 的平台限制：该接口只在 Intel 机型上报告热压力等级。所以旧实现里"热压力等级 ≥ 5 才恢复"在 Apple Silicon 机器上永远读不到值，等于没有保护。
-
-`powermetrics` 也不行：需要 root，且 macOS 27 上已没有 `smc` 采样器（只保留 `cpu_power` / `gpu_power` / `thermal` / `tasks` / `interrupts` / `network` / `disk`），其中的 `thermal` 也只给热压力状态，不给温度数值。
-
-### 测温数据来源
-
-用系统自带的 **`/usr/libexec/smcDiagnose`**。它原本是给维修诊断用的 SMC 全键导出工具，普通用户权限即可执行，一次调用约 1 秒，导出 2112 个 SMC 键，其中 **246 个是实时温度值**。实测这些读数会随负载真实变化，不是校准常量：
-
-- 空闲：CPU 核心簇 `TC10`–`TC53` 约 40–42°C，`TCMz` 约 51°C
-- 12 核满载 3 分钟后：`TC1x` 约 70°C，`TCMz` 约 84–92°C
-
-脚本取的键：
-
-- `TCMz` / `Tp0E`：SoC 最高热点温度（两个键读数一致）
-- `TCMb`：CPU 集群温度
-- `TC10`–`TC53`：20 个 CPU 核心簇温度
-- 以上取**最大值**作为"热点温度"，避免单颗核心读数抖动导致漏判
-- `TB0T` / `TG0B`：电池温度，仅作辅助判据
-
-### 阈值与依据
-
-- **SoC 热点 ≥ 95°C，连续 3 次检查**触发。M1 Max 的 Tjmax 约 105–110°C，热点约 95–100°C 开始主动降频。12 核满载实测最高 92°C，取 95°C 既能挡住真正的过热（合盖塞包里那种），又不会在日常重负载时误杀。连续 3 次（默认间隔 60 秒，即约 3 分钟）是为了过滤瞬时峰值。
-- **电池温度 ≥ 45°C，连续 3 次**触发。实测电池温度约 26°C，且热惰性大、升温慢，45°C 属于明显异常。作为 SoC 温度读不到时的兜底。
-
-两个阈值都可以用环境变量覆盖：`WATCHDOG_TEMP_LIMIT`、`WATCHDOG_BATT_TEMP_LIMIT`、`WATCHDOG_TEMP_STREAK`。
-
-过热触发后走和超时完全相同的流程：`pmset -a disablesleep 0` 恢复休眠、删除 `session` 与 `watchdog.pid`、日志里写一条 `overheat: ... disarming`。
-
-### 局限（需要知道）
-
-- **风扇转速读不到。** Apple Silicon 机型上 `F0Ac` / `F1Ac`（实际转速）恒为 0，即使 12 核满载、热点 92°C 也还是 0，同时 `F0Tg`（目标转速）也是 0。`F0Mn` / `F0Mx` 只是 1200 / 5779 这样的上下限常量。所以风扇 RPM **不能**用作判据，脚本只是把它记进日志方便排查，不参与判断。
-- 部分机型 `FNum` 报 2，但这不代表真有 2 个风扇，也不改变"转速读不到"的结论——`F0Ac`/`F1Ac` 都是 0。
-- **`smcDiagnose` 是未公开的系统工具。** 苹果可能在未来的 macOS 版本里改掉它的输出格式或删掉它。脚本对此做了防御：读不到温度时**不会**假装正常而静默放过，而是每次检查都往日志写一条 `thermal: SMC unreadable`，并且 `status` 会直接显示"过热保护：不可用"。建议升级系统后跑一次 `./看门狗 status` 确认还能读到温度。
-- 温度读数是 SoC 内部传感器，不等于机身表面温度。合盖放在软垫上时机身底部可能已经很烫而 SoC 还没到 95°C，所以物理摆放依然是第一道防线。
-
-### 检查一次当前读数
+## Quick Start
 
 ```bash
-./看门狗 status
+./看门狗 on 90      # keep awake for 90 minutes (asks for sudo password once)
+# close the lid and let the background job run
+./看门狗 status      # see remaining time, battery line, SoC temperature
+./看门狗 off         # end early and restore normal sleep
 ```
 
-会打印 SoC 温度、电池温度、风扇转速和当前阈值。
+## Usage
 
-## 安全底线（重要）
+```text
+看门狗 on [minutes]   enable lid-closed wake, default 120 minutes; needs sudo once
+看门狗 off            disable immediately and restore sleep (alias: disarm)
+看门狗 status         show current state, remaining time, temperature and thresholds
+看门狗 help           show help (aliases: -h, --help)
+```
 
-- 合盖运行务必放在**硬质、平整、通风**的桌面或立式支架上。
-- **绝对不要**放进背包、被窝、软垫上——散热口被堵，重负载会迅速升温。
-- 长时间或重负载任务（渲染、编译）建议开盖，或确保通风良好。
-- `disablesleep` 设置**跨重启保留**。如果哪天重启后没启用却依然合盖不睡，运行 `./看门狗 status`，若提示"重启残留"，立刻 `./看门狗 off`。
-
-## 可调参数
-
-通过环境变量覆盖默认值：
+Examples:
 
 ```bash
-WATCHDOG_BATTERY_FLOOR=30 ./看门狗 on 240   # 电量保护线 30%，时长 240 分钟
-WATCHDOG_CHECK_INTERVAL=30 ./看门狗 on      # 看门狗每 30 秒检查一次
-WATCHDOG_TEMP_LIMIT=90 ./看门狗 on          # SoC 过热阈值改成 90°C
-WATCHDOG_TEMP_STREAK=2 ./看门狗 on          # 连续 2 次超阈即触发（更快，也更容易误报）
+WATCHDOG_BATTERY_FLOOR=30 ./看门狗 on 240   # battery guard at 30%, session of 240 minutes
+WATCHDOG_CHECK_INTERVAL=30 ./看门狗 on      # check every 30 seconds
+WATCHDOG_TEMP_LIMIT=90 ./看门狗 on          # SoC overheat threshold at 90°C
+WATCHDOG_TEMP_STREAK=2 ./看门狗 on          # trigger after 2 consecutive over-threshold checks
 ```
 
-## 工作原理
+## Configuration
 
-- `on`：写会话状态（截止时间、电量保护线）→ `sudo pmset -a disablesleep 1` → 以 root 启动看门狗。
-- 看门狗：每 60 秒检查截止时间、供电方式与电量、SoC 热点温度；任一条件触发就执行 `pmset -a disablesleep 0` 并清理状态。
-- `off`：发信号给看门狗，由它恢复休眠，并再次显式确保 `disablesleep 0`。
-- 全部状态存放在 `~/.看门狗/`，日志在同目录的 `watchdog.log`。
+All settings are optional environment variables:
 
-## 与直接跑 `sudo pmset -a disablesleep 1` 的区别
+| Variable | Default | Meaning |
+|---|---|---|
+| `WATCHDOG_BATTERY_FLOOR` | `20` | Battery percentage below which sleep is restored (battery power only) |
+| `WATCHDOG_DEFAULT_MINUTES` | `120` | Default session length when `on` is called without a number |
+| `WATCHDOG_CHECK_INTERVAL` | `60` | Watchdog check interval in seconds |
+| `WATCHDOG_TEMP_LIMIT` | `95` | SoC hotspot threshold in °C |
+| `WATCHDOG_TEMP_STREAK` | `3` | Consecutive over-threshold checks before disarming |
+| `WATCHDOG_BATT_TEMP_LIMIT` | `45` | Battery temperature threshold in °C (secondary trigger) |
+| `WATCHDOG_SMC_TOOL` | `/usr/libexec/smcDiagnose` | Path to the SMC reading tool |
+| `WATCHDOG_STATE_DIR` | `~/.看门狗` | Directory for session, pid and log files |
 
-直接跑那条命令也能合盖不睡，但没有超时、没有电量/过热保护、且忘记关就会一直不睡。本工具把它变成"有期限、会自动收尾"的会话，把忘记关的风险兜住。
+State and logs live in `~/.看门狗/` (`session`, `watchdog.pid`, `watchdog.log`).
 
-## 许可
+## How it works
 
-MIT
+- `on`: writes the session state (deadline, battery floor) → `sudo pmset -a disablesleep 1` → starts the watchdog as root.
+- Watchdog: every `CHECK_INTERVAL` seconds checks the deadline, power source and charge, and SoC hotspot temperature. If any condition fires it runs `pmset -a disablesleep 0`, removes session and pid files, and logs the reason (e.g. `overheat: ... disarming`).
+- `off`: signals the watchdog to restore sleep, and explicitly ensures `disablesleep 0`.
+- Compared with running `sudo pmset -a disablesleep 1` directly, the session is time-limited and automatically cleaned up, so forgetting about it does not leave the machine unable to sleep.
+
+## Overheat protection
+
+On Apple Silicon, `pmset -g therm` prints only `Note: No ... recorded` lines — thermal pressure levels are an Intel-only interface. `powermetrics` needs root and on macOS 27 has no `smc` sampler; its `thermal` output is a pressure state, not a number.
+
+So Watchdawg reads temperatures from `/usr/libexec/smcDiagnose`, a system diagnostic tool that runs as a normal user, takes about a second per call, and dumps 2112 SMC keys of which 246 are live temperature readings. Keys used:
+
+- `TCMz` / `Tp0E` — SoC hotspot temperature
+- `TCMb` — CPU cluster temperature
+- `TC10`–`TC53` — 20 CPU core cluster sensors
+- the maximum of the above is the hotspot value
+- `TB0T` / `TG0B` — battery temperature, secondary criterion
+
+Thresholds: SoC hotspot ≥ 95°C for 3 consecutive checks (default every 60 s). Battery ≥ 45°C for 3 consecutive checks as a fallback when SoC temperature is unavailable.
+
+Known limits:
+
+- **Fan speed is not readable on Apple Silicon** (`F0Ac`/`F1Ac` stay 0 even under full load, `F0Tg` is 0), so RPM is logged only and never used as a trigger.
+- **`smcDiagnose` is an undocumented system tool.** Apple may change or remove it. Watchdawg handles that defensively: it logs `thermal: SMC unreadable` on every check and `status` reports overheat protection as unavailable. After a macOS upgrade, run `./看门狗 status` to confirm temperature readings still work.
+- Temperature is an internal SoC sensor, not the chassis surface temperature — physical placement is still the first line of defence.
+
+## Safety notes
+
+- When running lid-closed, place the laptop on a **hard, flat, ventilated** desk or stand.
+- **Never** put it in a backpack, under a blanket, or on a soft surface — blocked vents cause rapid heating under load.
+- For long or heavy workloads (rendering, compiling), keep the lid open or ensure good airflow.
+- `disablesleep` **persists across reboots**. If after a restart the machine stays awake with the lid closed, run `./看门狗 status`; if it reports a stale state, run `./看门狗 off` immediately.
+
+## FAQ
+
+**Does it work on Intel Macs?** It is designed for Apple Silicon (overheat readings use Apple Silicon SMC keys); Intel behaviour is not tested.
+**Why does `status` say overheat protection is unavailable?** `/usr/libexec/smcDiagnose` is missing or its output changed (for example after a macOS upgrade). The timeout and battery guards still work; temperature is simply not used. Check `WATCHDOG_SMC_TOOL`.
+**Will the Mac overheat in my bag?** Do not do that. Watchdawg's overheat guard reads SoC sensors and cannot detect blocked vents or chassis temperature; physical placement is the first defence.
+**What if I reboot while a session is active?** The watchdog process is gone, `disablesleep` may still be 1. `status` reports a stale state and `off` resets it.
+**Does it need a daemon or login item?** No. It is a plain script; nothing is installed except the files you clone.
+
+## Roadmap
+
+Ideas, not commitments:
+
+- [ ] Optional English alias for the script filename
+- [ ] Configurable log retention
+- [ ] Additional SMC key fallbacks for future macOS versions
+
+## Contributing
+
+Issues and pull requests are welcome. Changes must stay pure bash 3.2 compatible, must not add network access or dependencies, and should be tested with `./看门狗 status` and `./看门狗 help` on Apple Silicon. Contributions are licensed under MIT.
+
+## License
+
+[MIT](LICENSE) © 2026 heyMerlin
+
+## Acknowledgements
+
+- Inspired by the commercial Clamshell.app and the classic `caffeinate` / `pmset disablesleep` workflow.
+- Apple's `smcDiagnose` tool for making SoC temperature readings accessible without third-party kexts.
