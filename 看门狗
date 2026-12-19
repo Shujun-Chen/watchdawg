@@ -1,0 +1,343 @@
+#!/bin/bash
+# 看门狗 — 合盖保持唤醒工具（Clamshell.app 的本地命令行复刻）
+#
+# 核心：用 `pmset -a disablesleep 1` 阻止合盖休眠，配一个以 root 运行的
+#       看门狗，在超时 / 电池供电且电量过低 / SoC 温度过高时自动恢复休眠。
+# 测温：`/usr/libexec/smcDiagnose`（系统自带，普通用户即可读 SMC 温度键）。
+# 依赖：仅系统自带命令（pmset / ioreg / sudo / nohup），兼容 macOS bash 3.2。
+#
+# 用法：
+#   看门狗 on [分钟]   启用（默认 120 分钟），需要 sudo 密码一次
+#   看门狗 off         立即关闭并恢复休眠
+#   看门狗 status      查看当前状态
+#   看门狗 help        帮助
+
+set -u
+
+PROG="${0##*/}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT="$SCRIPT_DIR/$(basename "$0")"
+STATE_DIR="${WATCHDOG_STATE_DIR:-$HOME/.看门狗}"
+STATE_FILE="$STATE_DIR/session"
+PID_FILE="$STATE_DIR/watchdog.pid"
+LOG_FILE="$STATE_DIR/watchdog.log"
+
+BATTERY_FLOOR="${WATCHDOG_BATTERY_FLOOR:-20}"        # 电池供电时低于此百分比自动恢复
+DEFAULT_MINUTES="${WATCHDOG_DEFAULT_MINUTES:-120}"   # 默认会话时长（分钟）
+CHECK_INTERVAL="${WATCHDOG_CHECK_INTERVAL:-60}"      # 看门狗检查间隔（秒）
+
+# 过热保护。M1 Max 的 Tjmax 约 105-110°C，热点约 95-100°C 起开始降频；
+# 12 核满载实测热点 92°C，取 95°C 作为阈值既不误报又留出安全余量。
+SMC_TOOL="${WATCHDOG_SMC_TOOL:-/usr/libexec/smcDiagnose}"  # SMC 读数工具
+TEMP_LIMIT="${WATCHDOG_TEMP_LIMIT:-95}"              # SoC 热点温度阈值（°C）
+TEMP_STREAK="${WATCHDOG_TEMP_STREAK:-3}"             # 连续多少次超阈才判定过热
+BATT_TEMP_LIMIT="${WATCHDOG_BATT_TEMP_LIMIT:-45}"    # 电池温度阈值（°C），辅助判据
+
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+
+now() { date +%s; }
+log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG_FILE" 2>/dev/null; }
+
+# 读取 disablesleep 当前值（0/1）
+# 注意：disablesleep 只作为 "SleepDisabled" 出现在 `pmset -g` 的
+# "System-wide power settings" 块；`pmset -g custom` 里没有这个键
+disablesleep_value() {
+    ds=$(pmset -g 2>/dev/null | awk '/SleepDisabled/{print $2; exit}')
+    echo "${ds:-0}"
+}
+
+# 看门狗是否还活着
+# 看门狗以 root 运行，普通用户 kill -0 会因权限不足返回失败，故改用 ps 检查
+watchdog_alive() {
+    [ -f "$PID_FILE" ] || return 1
+    pid=$(cat "$PID_FILE" 2>/dev/null)
+    [ -n "$pid" ] || return 1
+    ps -p "$pid" -o command= 2>/dev/null | grep -q '__watchdog'
+}
+
+# 输出 "百分比 是否插电"，例如 "95 yes" / "45 no"
+# 注意 pmset -g batt 的电量字段形如 "95%;" —— 带分号，需先剔除非数字
+battery_info() {
+    pmset -g batt 2>/dev/null | awk '
+        /Now drawing from/ { conn = ($0 ~ /AC Power/) ? "yes" : "no" }
+        /InternalBattery/ {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^[0-9]+%/) {
+                    v = $i
+                    gsub(/[^0-9]/, "", v)
+                    print v, conn
+                    exit
+                }
+            }
+        }'
+}
+
+# 读取 SoC 温度 / 电池温度 / 风扇转速，输出 "热点 电池 风扇" 一行。
+#
+# 为什么要用 smcDiagnose：Apple Silicon 上 `pmset -g therm` 只会输出三条
+# "Note: No ... recorded"，拿不到任何数值；`powermetrics` 需要 root 且本机
+# 没有 smc 采样器（macOS 27 只保留 cpu_power/gpu_power/thermal/tasks/...）。
+# 而 /usr/libexec/smcDiagnose 是系统自带、普通用户即可执行的 SMC 全键导出，
+# 实测能拿到 2112 个键里的 246 个实时温度值，且随负载真实变化。
+#
+# 取用哪几个键：
+#   TCMz / Tp0E  SoC 最高热点温度（两颗传感器在本机读数一致）
+#   TCMb         CPU 集群温度
+#   TC10..TC53   各 CPU 核心簇温度
+#   以上取最大值作为 "热点温度"，避免单颗核心读数抖动漏判。
+#   TB0T / TG0B  电池温度，作为辅助判据（电池热惰性大，升得慢，不单独用）。
+#   F0Ac..FnAc   风扇实际转速 —— 本机恒为 0（见 README 说明），仅作记录不用作判据。
+smc_read() {
+    if [ ! -x "$SMC_TOOL" ]; then
+        echo ""
+        return 1
+    fi
+    "$SMC_TOOL" 2>/dev/null | awk -F',' '
+        {
+            k = $1; v = $2
+            gsub(/[ \t]/, "", k)
+            gsub(/[ \t]/, "", v)
+            if (v !~ /^-?[0-9]+(\.[0-9]+)?$/) next
+            v = v + 0
+            if (k ~ /^TC[0-9][0-9]$/ || k == "TCMz" || k == "Tp0E" || k == "TCMb") {
+                if (v > hot) hot = v
+            }
+            if (k == "TB0T" || k == "TG0B") { if (v > btemp) btemp = v }
+            if (k ~ /^F[0-9]Ac$/) fan = fan + v
+        }
+        END {
+            if (hot == "") { print ""; exit }
+            printf "%.1f %.1f %.0f\n", hot, btemp, fan
+        }'
+}
+
+# 浮点比较：$1 >= $2 返回 0
+ge() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a >= b) }'; }
+
+# 在 root 看门狗内部恢复休眠并清理状态
+disarm_root() {
+    pmset -a disablesleep 0 2>/dev/null
+    rm -f "$STATE_FILE" "$PID_FILE"
+    log "auto-disarmed"
+}
+
+# 看门狗主循环（以 root 运行）
+# 所有配置由命令行参数显式传入：sudo 会重置 HOME 与自定义环境变量，
+# 若依赖它们，看门狗会去 root 的目录找会话文件而读不到，导致误判退出。
+watchdog_loop() {
+    [ -n "${1:-}" ] && STATE_DIR="$1"
+    [ -n "${2:-}" ] && CHECK_INTERVAL="$2"
+    [ -n "${3:-}" ] && BATTERY_FLOOR="$3"
+    [ -n "${4:-}" ] && TEMP_LIMIT="$4"
+    [ -n "${5:-}" ] && TEMP_STREAK="$5"
+    [ -n "${6:-}" ] && BATT_TEMP_LIMIT="$6"
+    STATE_FILE="$STATE_DIR/session"
+    PID_FILE="$STATE_DIR/watchdog.pid"
+    LOG_FILE="$STATE_DIR/watchdog.log"
+
+    echo $$ >"$PID_FILE"
+    log "watchdog started pid=$$"
+    trap 'exit 0' TERM INT
+    trap 'disarm_root' EXIT
+
+    hot_streak=0   # 连续超阈次数，用于去抖
+
+    while :; do
+        # 后台 sleep + wait，保证 TERM 信号能及时打断并触发 trap
+        sleep "$CHECK_INTERVAL" &
+        wait $! 2>/dev/null
+
+        [ -f "$STATE_FILE" ] || exit 0
+        deadline=$(awk '{print $1}' "$STATE_FILE" 2>/dev/null)
+        floor=$(awk '{print $2}' "$STATE_FILE" 2>/dev/null)
+        [ -n "$deadline" ] || exit 0
+
+        if [ "$(now)" -ge "$deadline" ]; then
+            log "session timeout, disarming"
+            exit 0
+        fi
+
+        info=$(battery_info)
+        pct=$(echo "$info" | awk '{print $1}')
+        conn=$(echo "$info" | awk '{print $2}')
+        if [ "$conn" = "no" ] && [ -n "$pct" ] && [ "$pct" -lt "${floor:-$BATTERY_FLOOR}" ] 2>/dev/null; then
+            log "battery ${pct}% below floor ${floor:-$BATTERY_FLOOR}, disarming"
+            exit 0
+        fi
+
+        # ---- 过热保护 ----
+        # 读不到温度时（工具缺失/输出异常）不触发，但会记一次日志，
+        # 避免静默失效——这是设计要求里明确排除的旧行为。
+        smc=$(smc_read)
+        hot=$(echo "$smc" | awk '{print $1}')
+        btemp=$(echo "$smc" | awk '{print $2}')
+        fan=$(echo "$smc" | awk '{print $3}')
+
+        if [ -z "$hot" ]; then
+            log "thermal: SMC unreadable (tool=${SMC_TOOL}), skipping check"
+            hot_streak=0
+        else
+            log "thermal: soc=${hot}C batt=${btemp:-?}C fan=${fan:-?}rpm limit=${TEMP_LIMIT}C"
+
+            if ge "$hot" "$TEMP_LIMIT"; then
+                hot_streak=$((hot_streak + 1))
+                log "thermal: soc ${hot}C >= ${TEMP_LIMIT}C (streak $hot_streak/$TEMP_STREAK)"
+                if [ "$hot_streak" -ge "$TEMP_STREAK" ]; then
+                    log "overheat: soc ${hot}C sustained $hot_streak checks, disarming"
+                    exit 0
+                fi
+            elif [ -n "$btemp" ] && ge "$btemp" "$BATT_TEMP_LIMIT"; then
+                # 辅助判据：电池温度单独过高也判定异常发热
+                hot_streak=$((hot_streak + 1))
+                log "thermal: batt ${btemp}C >= ${BATT_TEMP_LIMIT}C (streak $hot_streak/$TEMP_STREAK)"
+                if [ "$hot_streak" -ge "$TEMP_STREAK" ]; then
+                    log "overheat: battery ${btemp}C sustained, disarming"
+                    exit 0
+                fi
+            else
+                hot_streak=0
+            fi
+        fi
+    done
+}
+
+cmd_on() {
+    mins="${1:-$DEFAULT_MINUTES}"
+    case "$mins" in
+        ''|*[!0-9]*) echo "错误：分钟数必须是正整数" >&2; exit 2 ;;
+    esac
+    [ "$mins" -gt 0 ] || { echo "错误：分钟数必须大于 0" >&2; exit 2; }
+
+    if watchdog_alive; then
+        echo "已有会话在运行，先执行 '$PROG off'"
+        cmd_status
+        exit 1
+    fi
+
+    deadline=$(( $(now) + mins * 60 ))
+    printf '%s %s\n' "$deadline" "$BATTERY_FLOOR" >"$STATE_FILE"
+
+    if ! sudo pmset -a disablesleep 1; then
+        rm -f "$STATE_FILE"
+        echo "启用失败：需要 sudo 权限" >&2
+        exit 1
+    fi
+
+    # 看门狗以 root 启动：显式传参，避免 sudo 重置 HOME/环境变量后读不到会话文件
+    sudo nohup "$SCRIPT" __watchdog "$STATE_DIR" "$CHECK_INTERVAL" "$BATTERY_FLOOR" \
+        "$TEMP_LIMIT" "$TEMP_STREAK" "$BATT_TEMP_LIMIT" >>"$LOG_FILE" 2>&1 &
+
+    i=0
+    while [ "$i" -lt 30 ]; do
+        watchdog_alive && break
+        sleep 0.2
+        i=$((i + 1))
+    done
+    if ! watchdog_alive; then
+        sudo pmset -a disablesleep 0
+        rm -f "$STATE_FILE"
+        echo "看门狗启动失败，已回滚休眠设置，请查看日志：$LOG_FILE" >&2
+        exit 1
+    fi
+
+    echo "已启用：合盖保持唤醒，${mins} 分钟后自动恢复休眠。"
+    echo "电池供电时若电量低于 ${BATTERY_FLOOR}% 也会自动恢复。"
+    echo "SoC 温度连续 ${TEMP_STREAK} 次 ≥ ${TEMP_LIMIT}°C 时立即恢复休眠。"
+    echo "手动结束：sudo $SCRIPT off（或直接 $PROG off）"
+}
+
+cmd_off() {
+    if watchdog_alive; then
+        pid=$(cat "$PID_FILE")
+        sudo kill -TERM "$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
+        i=0
+        while [ "$i" -lt 20 ]; do
+            watchdog_alive || break
+            sleep 0.2
+            i=$((i + 1))
+        done
+    fi
+    if sudo pmset -a disablesleep 0; then
+        rm -f "$STATE_FILE" "$PID_FILE"
+        echo "已恢复休眠。"
+    else
+        echo "错误：恢复休眠失败，休眠可能仍处于禁用状态，请手动执行 'sudo pmset -a disablesleep 0'" >&2
+        exit 1
+    fi
+}
+
+cmd_status() {
+    ds=$(disablesleep_value)
+    echo "disablesleep : ${ds:-读取失败}"
+    if watchdog_alive; then
+        echo "看门狗       : 运行中 (PID $(cat "$PID_FILE"))"
+        deadline=$(awk '{print $1}' "$STATE_FILE" 2>/dev/null)
+        if [ -n "$deadline" ]; then
+            left=$(( deadline - $(now) ))
+            if [ "$left" -gt 0 ]; then
+                echo "剩余时间     : $((left / 60)) 分 $((left % 60)) 秒"
+            else
+                echo "剩余时间     : 已到期，等待看门狗恢复"
+            fi
+        fi
+    else
+        echo "看门狗       : 未运行"
+    fi
+    info=$(battery_info)
+    pct=$(echo "$info" | awk '{print $1}')
+    conn=$(echo "$info" | awk '{print $2}')
+    if [ "$conn" = "yes" ]; then src="插电"; else src="电池"; fi
+    echo "电池         : ${pct:-?}% ($src)"
+    echo "电量保护线   : ${BATTERY_FLOOR}%（仅电池供电时生效）"
+
+    smc=$(smc_read)
+    hot=$(echo "$smc" | awk '{print $1}')
+    btemp=$(echo "$smc" | awk '{print $2}')
+    fan=$(echo "$smc" | awk '{print $3}')
+    if [ -n "$hot" ]; then
+        echo "SoC 温度     : ${hot}°C（阈值 ${TEMP_LIMIT}°C，连续 ${TEMP_STREAK} 次触发）"
+        [ -n "$btemp" ] && echo "电池温度     : ${btemp}°C（阈值 ${BATT_TEMP_LIMIT}°C）"
+        [ -n "$fan" ] && echo "风扇转速     : ${fan} RPM"
+        echo "过热保护     : 启用（数据源 ${SMC_TOOL}）"
+    else
+        echo "SoC 温度     : 读取失败（${SMC_TOOL} 不可用）"
+        echo "过热保护     : 不可用——请检查 ${SMC_TOOL} 是否可执行"
+    fi
+    if [ "$ds" = "1" ] && ! watchdog_alive; then
+        echo "⚠️  警告：休眠已被禁用但看门狗未运行——重启残留！请执行 '$PROG off' 恢复。"
+    fi
+    echo "日志         : $LOG_FILE"
+}
+
+usage() {
+    cat <<EOF
+用法: $PROG <命令> [参数]
+
+命令:
+  on [分钟]   启用合盖保持唤醒（默认 ${DEFAULT_MINUTES} 分钟），需 sudo 密码一次
+  off         立即关闭并恢复休眠
+  status      查看当前状态
+  help        显示本帮助
+
+环境变量（可选）:
+  WATCHDOG_BATTERY_FLOOR   电量保护线，默认 ${BATTERY_FLOOR}
+  WATCHDOG_DEFAULT_MINUTES 默认时长，默认 ${DEFAULT_MINUTES}
+  WATCHDOG_CHECK_INTERVAL  看门狗检查间隔秒数，默认 ${CHECK_INTERVAL}
+  WATCHDOG_TEMP_LIMIT      SoC 过热阈值（°C），默认 ${TEMP_LIMIT}
+  WATCHDOG_TEMP_STREAK     连续超阈次数才触发，默认 ${TEMP_STREAK}
+  WATCHDOG_BATT_TEMP_LIMIT 电池过热阈值（°C），默认 ${BATT_TEMP_LIMIT}
+  WATCHDOG_SMC_TOOL        SMC 读数工具路径，默认 ${SMC_TOOL}
+
+注意: disablesleep 设置跨重启保留。重启后请运行 '$PROG status' 检查，
+      若显示"重启残留"请执行 '$PROG off'。合盖运行务必垫高、通风，勿放包内。
+EOF
+}
+
+case "${1:-}" in
+    on) shift; cmd_on "$@" ;;
+    off|disarm) cmd_off ;;
+    status) cmd_status ;;
+    __watchdog) shift; watchdog_loop "$@" ;;
+    help|-h|--help) usage ;;
+    *) usage; exit 2 ;;
+esac
