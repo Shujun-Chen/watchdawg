@@ -6,6 +6,16 @@
 
 macOS 默认合盖就强制休眠（硬件级），`caffeinate` 挡不住。真正的开关是 `pmset -a disablesleep 1`，但它有两个坑：需要 sudo、且跨重启保留——忘了关把机器塞包里会过热。这个工具就是把开关包起来，加上看门狗，解决这两个坑。
 
+## 仓库
+
+仓库名：**watchdawg**（中文名「看门狗」对应到这里）。
+
+```bash
+git clone https://github.com/Shujun-Chen/watchdawg.git
+cd watchdawg
+./看门狗 status
+```
+
 ## 环境要求
 
 - Apple Silicon Mac（M 系列），macOS 26 及以上
