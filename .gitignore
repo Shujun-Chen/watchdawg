@@ -1,0 +1,5 @@
+.DS_Store
+/rust/target/
+/server/bin/
+/server/node_modules/
+*.swp

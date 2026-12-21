@@ -1,0 +1,15 @@
+[package]
+name = "watchdawg"
+version = "2.0.0"
+edition = "2021"
+description = "Clamshell keep-awake with a root watchdog that auto-restores sleep on timeout, low battery or overheating"
+license = "MIT"
+
+[[bin]]
+name = "watchdawg"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
