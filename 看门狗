@@ -4,7 +4,7 @@
 # 核心：用 `pmset -a disablesleep 1` 阻止合盖休眠，配一个以 root 运行的
 #       看门狗，在超时 / 电池供电且电量过低 / SoC 温度过高时自动恢复休眠。
 # 测温：`/usr/libexec/smcDiagnose`（系统自带，普通用户即可读 SMC 温度键）。
-# 依赖：仅系统自带命令（pmset / ioreg / sudo / nohup），兼容 macOS bash 3.2。
+# 依赖：仅系统自带命令（pmset / sudo / nohup / awk / ps / smcDiagnose），兼容 macOS bash 3.2。
 #
 # 用法：
 #   看门狗 on [分钟]   启用（默认 120 分钟），需要 sudo 密码一次
@@ -131,6 +131,7 @@ watchdog_loop() {
     [ -n "${4:-}" ] && TEMP_LIMIT="$4"
     [ -n "${5:-}" ] && TEMP_STREAK="$5"
     [ -n "${6:-}" ] && BATT_TEMP_LIMIT="$6"
+    [ -n "${7:-}" ] && SMC_TOOL="$7"
     STATE_FILE="$STATE_DIR/session"
     PID_FILE="$STATE_DIR/watchdog.pid"
     LOG_FILE="$STATE_DIR/watchdog.log"
@@ -206,6 +207,8 @@ cmd_on() {
     case "$mins" in
         ''|*[!0-9]*) echo "错误：分钟数必须是正整数" >&2; exit 2 ;;
     esac
+    # 去掉前导零：bash 算术会把 08/09 当成非法八进制（value too great for base）
+    mins=$((10#$mins))
     [ "$mins" -gt 0 ] || { echo "错误：分钟数必须大于 0" >&2; exit 2; }
 
     if watchdog_alive; then
@@ -225,7 +228,7 @@ cmd_on() {
 
     # 看门狗以 root 启动：显式传参，避免 sudo 重置 HOME/环境变量后读不到会话文件
     sudo nohup "$SCRIPT" __watchdog "$STATE_DIR" "$CHECK_INTERVAL" "$BATTERY_FLOOR" \
-        "$TEMP_LIMIT" "$TEMP_STREAK" "$BATT_TEMP_LIMIT" >>"$LOG_FILE" 2>&1 &
+        "$TEMP_LIMIT" "$TEMP_STREAK" "$BATT_TEMP_LIMIT" "$SMC_TOOL" >>"$LOG_FILE" 2>&1 &
 
     i=0
     while [ "$i" -lt 30 ]; do

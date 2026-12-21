@@ -38,7 +38,7 @@ macOS 默认合盖就强制休眠，`caffeinate` 挡不住。真正的开关是 
 
 Watchdawg 把这个开关包成一个有期限的会话，配一个以 root 运行的看门狗进程。会话结束（超时、电池供电且电量过低、SoC 温度过高）时自动执行 `disablesleep 0` 并清理状态，且不需要你再输一次密码。
 
-它只有一个自包含的 Bash 脚本，除 macOS 自带的工具（`pmset`、`sudo`、`nohup`、`ioreg`）外没有任何依赖，也不联网。
+它只有一个自包含的 Bash 脚本，除 macOS 自带的工具（`pmset`、`sudo`、`nohup`、`awk`、`ps`，以及测温用的 `/usr/libexec/smcDiagnose`）外没有任何依赖，也不联网。
 
 ## 特性
 
@@ -55,7 +55,7 @@ Watchdawg 把这个开关包成一个有期限的会话，配一个以 root 运�
 环境要求：
 
 - Apple Silicon Mac（M 系列），macOS 26 及以上（过热保护在 macOS 27 上实测可用）
-- 系统自带 `bash` 3.2、`pmset`、`sudo`、`nohup`、`ioreg`，无需安装任何东西
+- 系统自带 `bash` 3.2、`pmset`、`sudo`、`nohup`、`awk`、`ps`，无需安装任何东西
 - 每次 `on` 需要输入一次 `sudo` 密码（看门狗本身以 root 运行）
 - 测温依赖系统自带的 `/usr/libexec/smcDiagnose`
 

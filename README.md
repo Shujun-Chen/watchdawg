@@ -40,7 +40,7 @@ macOS forces a laptop to sleep when you close the lid. `caffeinate` cannot stop 
 
 Watchdawg wraps that switch in a time-limited session with a root watchdog process. When the session ends — by timeout, by low battery on battery power, or by high SoC temperature — it sets `disablesleep 0` and cleans up, without asking for your password again.
 
-It is a single self-contained Bash script with no dependencies beyond the tools macOS ships with (`pmset`, `sudo`, `nohup`, `ioreg`), and it does not use the network.
+It is a single self-contained Bash script with no dependencies beyond the tools macOS ships with (`pmset`, `sudo`, `nohup`, `awk`, `ps`, and `/usr/libexec/smcDiagnose` for temperature), and it does not use the network.
 
 ## Features
 
@@ -57,7 +57,7 @@ It is a single self-contained Bash script with no dependencies beyond the tools 
 Requirements:
 
 - Apple Silicon Mac (M series), macOS 26 or later (overheat protection tested on macOS 27)
-- System `bash` 3.2, `pmset`, `sudo`, `nohup`, `ioreg` — nothing to install
+- System `bash` 3.2, `pmset`, `sudo`, `nohup`, `awk`, `ps` — nothing to install
 - `sudo` access once per `on` command (the watchdog itself runs as root)
 - `/usr/libexec/smcDiagnose` (bundled with the system) for temperature readings
 
